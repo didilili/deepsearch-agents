@@ -8,7 +8,12 @@ Markdown 转 PDF 工具
 import html
 import logging
 import re
+from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
+from xml.etree.ElementTree import Element, SubElement
+
+from markdown import Markdown
 
 try:
     from reportlab.lib import colors
@@ -149,6 +154,18 @@ def _markdown_to_story(
     将常见 Markdown 结构转换为 ReportLab story
     """
     story = []
+    inline_parser = Markdown()
+    # 原始 HTML 作为报告文本显示，只有 Markdown 生成的节点可以进入渲染。
+    inline_parser.inlinePatterns.deregister("html")
+    inline_parser.inlinePatterns.deregister("entity")
+
+    def format_inline(text: str) -> str:
+        root = Element("div")
+        paragraph = SubElement(root, "p")
+        paragraph.text = text
+        inline_parser.treeprocessors["inline"].run(root)
+        return _render_inline(paragraph)
+
     lines = md_content.splitlines()
     index = 0
     paragraph_lines: list[str] = []
@@ -156,7 +173,7 @@ def _markdown_to_story(
     def flush_paragraph() -> None:
         if paragraph_lines:
             text = " ".join(line.strip() for line in paragraph_lines)
-            story.append(Paragraph(_format_inline(text), styles["body"]))
+            story.append(Paragraph(format_inline(text), styles["body"]))
             paragraph_lines.clear()
 
     while index < len(lines):
@@ -183,7 +200,7 @@ def _markdown_to_story(
         if _is_table_start(lines, index):
             flush_paragraph()
             table_rows, index = _collect_table(lines, index)
-            story.append(_build_table(table_rows, styles))
+            story.append(_build_table(table_rows, styles, format_inline))
             story.append(Spacer(1, 8))
             continue
 
@@ -192,14 +209,14 @@ def _markdown_to_story(
             flush_paragraph()
             level, text = heading
             style_name = "h1" if level == 1 else "h2" if level == 2 else "h3"
-            story.append(Paragraph(_format_inline(text), styles[style_name]))
+            story.append(Paragraph(format_inline(text), styles[style_name]))
             index += 1
             continue
 
         bullet = _parse_bullet(stripped)
         if bullet:
             flush_paragraph()
-            story.append(Paragraph(f"• {_format_inline(bullet)}", styles["body"]))
+            story.append(Paragraph(f"• {format_inline(bullet)}", styles["body"]))
             index += 1
             continue
 
@@ -262,14 +279,18 @@ def _split_table_row(line: str) -> list[str]:
     return [cell.strip() for cell in line.strip().strip("|").split("|")]
 
 
-def _build_table(rows: list[list[str]], styles: dict[str, ParagraphStyle]):
+def _build_table(
+    rows: list[list[str]],
+    styles: dict[str, ParagraphStyle],
+    format_inline: Callable[[str], str],
+):
     """
     构建 PDF 表格
     """
     column_count = max(len(row) for row in rows)
     normalized_rows = [row + [""] * (column_count - len(row)) for row in rows]
     data = [
-        [Paragraph(_format_inline(cell), styles["body"]) for cell in row]
+        [Paragraph(format_inline(cell), styles["body"]) for cell in row]
         for row in normalized_rows
     ]
     table = Table(data, repeatRows=1)
@@ -289,11 +310,30 @@ def _build_table(rows: list[list[str]], styles: dict[str, ParagraphStyle]):
     return table
 
 
-def _format_inline(text: str) -> str:
-    """
-    处理基础行内 Markdown 标记
-    """
-    escaped = html.escape(text)
-    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
-    escaped = re.sub(r"`(.+?)`", r'<font name="Courier">\1</font>', escaped)
-    return escaped
+def _render_inline(node: Element) -> str:
+    """将 Markdown 的行内节点转换为限定的 ReportLab 标记。"""
+    text = html.escape(node.text or "")
+    text += "".join(_render_inline(child) + html.escape(child.tail or "") for child in node)
+    if node.tag == "strong":
+        return f"<b>{text}</b>"
+    if node.tag == "em":
+        return f"<i>{text}</i>"
+    if node.tag == "code":
+        return f'<font name="Courier">{text}</font>'
+    if node.tag == "img":
+        return html.escape(node.get("alt", ""))
+    if node.tag == "a":
+        href = node.get("href", "")
+        if _is_web_url(href):
+            return f'<a href="{html.escape(href, quote=True)}" color="#17568c"><u>{text}</u></a>'
+    return text
+
+
+def _is_web_url(href: str) -> bool:
+    if any(char.isspace() or ord(char) < 32 for char in href):
+        return False
+    try:
+        url = urlsplit(href)
+        return url.scheme in {"http", "https"} and bool(url.hostname)
+    except ValueError:
+        return False
