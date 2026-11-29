@@ -15,6 +15,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agent.llm import model
 from app.agent.prompts import main_agent_content
+from app.agent.report_skill import SKILLS_PERMISSIONS, SKILLS_ROOT, report_skill_files
 from app.agent.subagents.database_query_agent import database_query_agent
 from app.agent.subagents.knowledge_base_agent import knowledge_base_agent
 from app.agent.subagents.network_search_agent import network_search_agent
@@ -40,6 +41,8 @@ main_agent = create_deep_agent(
     tools=[generate_markdown, convert_md_to_pdf, read_file_content],
     checkpointer=InMemorySaver(),
     subagents=[database_query_agent, network_search_agent, knowledge_base_agent],
+    skills=[SKILLS_ROOT],
+    permissions=SKILLS_PERMISSIONS,
 )
 
 # 当前文件位于 app/agent/main_agent.py，parents[1] 即 app 目录
@@ -111,7 +114,10 @@ async def run_deep_agent(task_query, session_id):
     try:
         # astream 会持续产出模型节点、工具节点和子智能体节点的状态片段
         async for chunk in main_agent.astream(
-            {"messages": [{"role": "user", "content": task_query + path_instruction}]},
+            {
+                "messages": [{"role": "user", "content": task_query + path_instruction}],
+                "files": report_skill_files(),
+            },
             config=config,
         ):
             # chunk 形如 {"model": {"messages": [...]}}，这里主要关心模型最新消息
