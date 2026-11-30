@@ -1,6 +1,7 @@
+import json
 import os
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from requests import ConnectionError, Response
 
@@ -45,6 +46,17 @@ class RagflowSessionCleanupTests(unittest.TestCase):
         self.assertEqual(self.ask(), "测试答案")
         self.assert_cleanup()
 
+    def test_sse_without_charset_decodes_chinese_as_utf8(self):
+        data = json.dumps({"data": {"answer": "内部知识库"}}, ensure_ascii=False)
+        self.response.headers["Content-Type"] = "text/event-stream"
+        self.response.encoding = "ISO-8859-1"
+        self.response._content = f"data: {data}\n\ndata: [DONE]\n\n".encode("utf-8")
+        self.response._content_consumed = True
+        del self.response.iter_lines
+
+        self.assertEqual(self.ask(), "内部知识库")
+        self.assert_cleanup()
+
     def test_request_failure_still_deletes_session(self):
         self.client.post.side_effect = ConnectionError("connection interrupted")
 
@@ -57,6 +69,34 @@ class RagflowSessionCleanupTests(unittest.TestCase):
 
         self.assertIn("503", self.ask())
         self.response.iter_lines.assert_not_called()
+        self.assert_cleanup()
+        self.client.post.assert_called_once()
+
+    def test_legacy_not_found_reuses_session_on_new_route(self):
+        missing = Response()
+        missing.status_code = 404
+        missing.close = Mock()
+        self.client.post.side_effect = [missing, self.response]
+        payload = {
+            "messages": [{"role": "user", "content": "测试问题"}],
+            "stream": True,
+            "session_id": "test-session",
+        }
+
+        self.assertEqual(self.ask(), "测试答案")
+        self.assertEqual(
+            self.client.post.call_args_list,
+            [
+                call("/chats/test-chat/completions", payload, stream=True),
+                call(
+                    "/chat/completions",
+                    {**payload, "chat_id": "test-chat"},
+                    stream=True,
+                ),
+            ],
+        )
+        missing.close.assert_called_once_with()
+        self.chat.create_session.assert_called_once()
         self.assert_cleanup()
 
     def test_invalid_stream_closes_response_and_deletes_session(self):

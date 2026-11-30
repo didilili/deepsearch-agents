@@ -81,16 +81,26 @@ def create_ask_delete(chat_name, question) -> str:
 
         # SDK 暂未直接封装当前流式接口，这里通过底层 post 调用 Chat completions API
         try:
-            with ragflow_client.post(
-                f"/chats/{use_chat.id}/completions",
-                {
-                    "messages": [{"role": "user", "content": question}],
-                    "stream": True,
-                    "session_id": session.id,
-                },
-                stream=True,
-            ) as response:
+            payload = {
+                "messages": [{"role": "user", "content": question}],
+                "stream": True,
+                "session_id": session.id,
+            }
+            response = ragflow_client.post(
+                f"/chats/{use_chat.id}/completions", payload, stream=True
+            )
+            # RAGFlow 1.0 将 chat_id 移入统一会话接口的请求体。
+            if response.status_code == 404:
+                response.close()
+                response = ragflow_client.post(
+                    "/chat/completions",
+                    {**payload, "chat_id": use_chat.id},
+                    stream=True,
+                )
+            with response:
                 response.raise_for_status()
+                # SSE 固定使用 UTF-8，服务端可能未在 Content-Type 声明 charset。
+                response.encoding = "utf-8"
                 result = ""
                 for line in response.iter_lines(decode_unicode=True):
                     if not line:
