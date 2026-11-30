@@ -7,12 +7,15 @@ create_ask_delete 用于创建临时会话、发起一次问题查询，并在�
 """
 
 import json
+import logging
 
 from langchain_core.tools import tool
 from ragflow_sdk import RAGFlow
 
 from app.api.monitor import monitor
 from app.ragflow.rag_config import _load_ragflow_env
+
+logger = logging.getLogger(__name__)
 
 # 模块级复用 RAGFlow 客户端，避免每次工具调用都重新初始化 SDK 对象
 api_key, base_url = _load_ragflow_env()
@@ -77,40 +80,55 @@ def create_ask_delete(chat_name, question) -> str:
         session = use_chat.create_session(name="temp_session_ask")
 
         # SDK 暂未直接封装当前流式接口，这里通过底层 post 调用 Chat completions API
-        response = ragflow_client.post(
-            f"/chats/{use_chat.id}/completions",
-            {
+        try:
+            payload = {
                 "messages": [{"role": "user", "content": question}],
                 "stream": True,
                 "session_id": session.id,
-            },
-            stream=True,
-        )
-        result = ""
-        for line in response.iter_lines(decode_unicode=True):
-            if not line:
-                continue
+            }
+            response = ragflow_client.post(
+                f"/chats/{use_chat.id}/completions", payload, stream=True
+            )
+            # RAGFlow 1.0 将 chat_id 移入统一会话接口的请求体。
+            if response.status_code == 404:
+                response.close()
+                response = ragflow_client.post(
+                    "/chat/completions",
+                    {**payload, "chat_id": use_chat.id},
+                    stream=True,
+                )
+            with response:
+                response.raise_for_status()
+                # SSE 固定使用 UTF-8，服务端可能未在 Content-Type 声明 charset。
+                response.encoding = "utf-8"
+                result = ""
+                for line in response.iter_lines(decode_unicode=True):
+                    if not line:
+                        continue
 
-            # RAGFlow 流式返回遵循 SSE 风格：每行以 data: 开头，[DONE] 表示结束
-            line = line.removeprefix("data:").strip()
-            if line == "[DONE]":
-                break
-            data = json.loads(line)
-            chunk_data = data.get("data")
-            if not isinstance(chunk_data, dict):
-                continue
-            answer = chunk_data.get("answer")
-            if answer:
-                # 部分流式片段会返回“截至当前的完整答案”，部分会返回增量内容
-                # 这里兼容两种情况，尽量避免重复拼接
-                if answer.startswith(result):
-                    result = answer
-                elif not result.startswith(answer):
-                    result += answer
-
-        # 临时会话只用于本次工具调用，查询结束后删除，避免 RAGFlow 页面堆积无用会话
-        use_chat.delete_sessions(ids=[session.id])
-        return result
+                    # RAGFlow 流式返回遵循 SSE 风格：每行以 data: 开头，[DONE] 表示结束
+                    line = line.removeprefix("data:").strip()
+                    if line == "[DONE]":
+                        break
+                    data = json.loads(line)
+                    chunk_data = data.get("data")
+                    if not isinstance(chunk_data, dict):
+                        continue
+                    answer = chunk_data.get("answer")
+                    if answer:
+                        # 部分流式片段会返回“截至当前的完整答案”，部分会返回增量内容
+                        # 这里兼容两种情况，尽量避免重复拼接
+                        if answer.startswith(result):
+                            result = answer
+                        elif not result.startswith(answer):
+                            result += answer
+                return result
+        finally:
+            # 无论提问是否成功，都尝试清理本次调用创建的临时会话。
+            try:
+                use_chat.delete_sessions(ids=[session.id])
+            except Exception:
+                logger.warning("删除 RAGFlow 临时会话失败", exc_info=True)
     except Exception as e:
         return f"提问失败，错误原因：{str(e)}"
 
