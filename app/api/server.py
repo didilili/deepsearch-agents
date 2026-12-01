@@ -52,6 +52,7 @@ app = FastAPI(title="DeepAgents API", lifespan=lifespan)
 
 # 保存 thread_id -> 后台 Agent 任务，用于同一会话任务替换和主动取消
 active_tasks: dict[str, asyncio.Task] = {}
+CANCEL_WAIT_SECONDS = 1.0
 
 # output 保存每个会话最终工作区，前端只允许从这里浏览和下载生成文件
 output_dir = project_root / "output"
@@ -117,28 +118,23 @@ async def cancel_task(thread_id: str):
     """
     取消指定 thread_id 对应的后台 Agent 任务。
 
-    注意：取消会向 asyncio.Task 注入 CancelledError。若底层第三方工具正在执行不可中断
-    的同步阻塞调用，任务可能需要等该调用返回后才会真正结束。
+    如果异步清理尚未完成，返回 cancelling，并保留任务登记直到后台任务结束。
     """
     task = active_tasks.get(thread_id)
     if not task or task.done():
         active_tasks.pop(thread_id, None)
         raise HTTPException(status_code=404, detail="任务不存在或已结束")
 
-    # 先发出取消信号，再短暂等待协程响应；若底层阻塞中，则返回 cancelling 给前端继续展示状态
-    task.cancel()
-    try:
-        await asyncio.wait_for(task, timeout=1.0)
-    except asyncio.CancelledError:
-        _forget_task(thread_id, task)
-        return {"status": "cancelled", "thread_id": thread_id}
-    except asyncio.TimeoutError:
+    # 重复请求以及等待超时都不能再次打断任务的取消清理。
+    if not task.cancelling():
+        task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=CANCEL_WAIT_SECONDS)
+    if not done:
         return {"status": "cancelling", "thread_id": thread_id}
-    except Exception as e:
-        _forget_task(thread_id, task)
-        return {"status": "cancelled", "thread_id": thread_id, "message": str(e)}
 
     _forget_task(thread_id, task)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        return {"status": "cancelled", "thread_id": thread_id, "message": str(error)}
     return {"status": "cancelled", "thread_id": thread_id}
 
 
