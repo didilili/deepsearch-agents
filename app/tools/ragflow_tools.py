@@ -36,7 +36,15 @@ def get_assistant_list() -> str:
     try:
         # list_chats 查询的是 RAGFlow 的 Chat 层，不是 Dataset 层
         # Chat 负责对外问答，Dataset 只负责承载文档
-        chat_list = ragflow_client.list_chats()
+        page_size = 30
+        page = 1
+        chat_list = []
+        while True:
+            batch = ragflow_client.list_chats(page=page, page_size=page_size)
+            chat_list.extend(batch)
+            if len(batch) < page_size:
+                break
+            page += 1
         if not chat_list:
             return "没有任何可用助手"
 
