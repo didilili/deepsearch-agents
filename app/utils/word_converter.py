@@ -259,7 +259,8 @@ def _split_table_row(line: str) -> list[str]:
     """
     拆分 Markdown 表格行
     """
-    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+    content = line.strip().removeprefix("|").removesuffix("|")
+    return [cell.strip() for cell in content.split("|")]
 
 
 def _build_table(rows: list[list[str]], styles: dict[str, ParagraphStyle]):
