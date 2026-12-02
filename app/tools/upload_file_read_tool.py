@@ -70,9 +70,18 @@ def read_file_content(
         elif ext == ".docx":
             if docx is None:
                 return "错误：未安装 'python-docx' 库，无法读取 Word 文件。"
-            # python-docx 读取段落文本，适合课程中的普通 Word 附件
+            from docx.oxml.ns import qn
+            from docx.table import Table
+            from docx.text.paragraph import Paragraph
+
             doc = docx.Document(str(file_path))
-            full_text = [para.text for para in doc.paragraphs]
+            full_text = []
+            for block in doc.element.body.iterchildren():
+                if block.tag == qn("w:p"):
+                    full_text.append(Paragraph(block, doc).text)
+                elif block.tag == qn("w:tbl"):
+                    for row in Table(block, doc).rows:
+                        full_text.append("\t".join(cell.text for cell in row.cells))
             return "\n".join(full_text)
 
         elif ext == ".pdf":
